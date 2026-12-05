@@ -1,7 +1,6 @@
-
+import os
 import cv2
 import numpy as np
-import os
 
 # ============================================================
 # 1. CONFIGURATION
@@ -10,12 +9,18 @@ import os
 VIDEOS = [
     ("scan_0deg.mp4", 0),
     ("scan_120deg.mp4", 120),
-    ("scan_240deg.mp4", 240)
+    ("scan_240deg.mp4", 240),
 ]
 
 # Camera calibration resolution
 CALIB_WIDTH = 1280
 CALIB_HEIGHT = 720
+
+# Laser detection thresholds
+MIN_INTENSITY_DIFF = 40
+PEAK_MIN_BRIGHTNESS = 50
+CORE_THRESHOLD_RATIO = 0.65
+ROI_PADDING = 6
 
 # Vertical camera movement
 CAMERA_SPEED_MM_S = 3.75
@@ -25,7 +30,6 @@ DEFAULT_FPS = 30.0
 # X = horizontal
 # Y = vertical (downward)
 # Z = forward
-
 CAMERA_ORIGIN = np.array([0.0, 0.0, 0.0])
 
 # Rotation axis parallel to Y
@@ -34,9 +38,9 @@ ROTATION_CENTER = np.array([0.0, 0.0, 510.0])
 
 # RGB colours
 SCAN_COLORS = {
-    0:   [255, 0, 0],
+    0: [255, 0, 0],
     120: [0, 255, 0],
-    240: [0, 0, 255]
+    240: [0, 0, 255],
 }
 
 
@@ -77,14 +81,13 @@ print("=================================\n")
 
 
 # ============================================================
-# 3. LASER LINE DETECTION
+# 3. LASER LINE DETECTION (RED ROI + BRIGHT CORE CENTROID)
 # ============================================================
 
 def detect_laser(frame):
-
     b, g, r = cv2.split(frame)
 
-    intensity = (
+    red_intensity = (
         r.astype(np.float32)
         - np.maximum(
             b.astype(np.float32),
@@ -92,39 +95,69 @@ def detect_laser(frame):
         )
     )
 
-    intensity[intensity < 40] = 0
+    red_intensity[red_intensity < MIN_INTENSITY_DIFF] = 0
+
+    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
 
     subpixel_u = []
     subpixel_v = []
 
     for u in range(CALIB_WIDTH):
+        col_red = red_intensity[:, u]
 
-        col = intensity[:, u]
+        # Step 1: Locate the red laser region in this column
+        red_rows = np.where(col_red > 0)[0]
 
-        max_val = np.max(col)
+        if len(red_rows) == 0:
+            continue
 
-        if max_val > 50:
+        v_start = max(0, int(red_rows.min()) - ROI_PADDING)
+        v_end = min(CALIB_HEIGHT, int(red_rows.max()) + ROI_PADDING + 1)
 
-            vmax = np.argmax(col)
+        # Step 2: Inspect grayscale brightness inside the ROI
+        roi = gray[v_start:v_end, u].astype(np.float32)
 
-            start = max(0, vmax - 2)
-            end = min(CALIB_HEIGHT, vmax + 3)
+        if len(roi) == 0:
+            continue
 
-            region = col[start:end]
+        peak_idx = int(np.argmax(roi))
+        peak_val = float(roi[peak_idx])
 
-            weights = np.arange(start, end)
+        if peak_val < PEAK_MIN_BRIGHTNESS:
+            continue
 
-            total = np.sum(region)
+        # Step 3: Adaptive threshold around the bright core
+        threshold = max(
+            float(PEAK_MIN_BRIGHTNESS),
+            peak_val * CORE_THRESHOLD_RATIO
+        )
 
-            if total > 0:
+        left = peak_idx
+        right = peak_idx
 
-                # Sub-pixel weighted centroid
-                center = (
-                    np.sum(weights * region) / total
-                )
+        while left > 0 and roi[left - 1] >= threshold:
+            left -= 1
 
-                subpixel_u.append(u)
-                subpixel_v.append(center)
+        while right < len(roi) - 1 and roi[right + 1] >= threshold:
+            right += 1
+
+        region = roi[left:right + 1]
+        weights = np.maximum(region - threshold, 0.0)
+        total_intensity = float(np.sum(weights))
+
+        if total_intensity <= 0.0:
+            continue
+
+        positions = np.arange(
+            v_start + left,
+            v_start + right + 1,
+            dtype=np.float64
+        )
+
+        v_center = float(np.sum(positions * weights) / total_intensity)
+
+        subpixel_u.append(float(u))
+        subpixel_v.append(v_center)
 
     return subpixel_u, subpixel_v
 
@@ -134,7 +167,6 @@ def detect_laser(frame):
 # ============================================================
 
 def triangulate(us, vs):
-
     if len(us) == 0:
         return np.empty((0, 3), dtype=np.float64)
 
@@ -190,7 +222,6 @@ def triangulate(us, vs):
 # ============================================================
 
 def compensate_camera_motion(points, frame_idx, fps):
-
     # Camera moves downward along positive Y
     elapsed_time = frame_idx / fps
 
@@ -211,7 +242,6 @@ def compensate_camera_motion(points, frame_idx, fps):
 # ============================================================
 
 def inverse_rotate_points(points, angle_deg):
-
     if angle_deg == 0:
         return points.copy()
 
@@ -242,7 +272,6 @@ def inverse_rotate_points(points, angle_deg):
 # ============================================================
 
 def save_ply(filename, points, colors):
-
     if len(points) == 0:
         print("No points to save:", filename)
         return
@@ -250,7 +279,6 @@ def save_ply(filename, points, colors):
     print(f"Saving {len(points)} points -> {filename}")
 
     with open(filename, "w") as f:
-
         f.write("ply\n")
         f.write("format ascii 1.0\n")
 
@@ -267,7 +295,6 @@ def save_ply(filename, points, colors):
         f.write("end_header\n")
 
         for p, c in zip(points, colors):
-
             f.write(
                 f"{p[0]:.4f} "
                 f"{p[1]:.4f} "
@@ -286,9 +313,7 @@ merged_points = []
 merged_colors = []
 
 for video_file, angle in VIDEOS:
-
     if not os.path.exists(video_file):
-
         print("Video not found:", video_file)
         continue
 
@@ -301,7 +326,6 @@ for video_file, angle in VIDEOS:
     cap = cv2.VideoCapture(video_file)
 
     if not cap.isOpened():
-
         print("Could not open video:", video_file)
         continue
 
@@ -317,7 +341,6 @@ for video_file, angle in VIDEOS:
     scan_points = []
 
     while True:
-
         ret, frame = cap.read()
 
         if not ret:
@@ -326,7 +349,6 @@ for video_file, angle in VIDEOS:
         # --------------------------------------------
         # A. RESIZE FRAME
         # --------------------------------------------
-
         frame = cv2.resize(
             frame,
             (CALIB_WIDTH, CALIB_HEIGHT)
@@ -335,21 +357,17 @@ for video_file, angle in VIDEOS:
         # --------------------------------------------
         # B. DETECT LASER
         # --------------------------------------------
-
         us, vs = detect_laser(frame)
 
         # --------------------------------------------
         # C. LASER TRIANGULATION
         # --------------------------------------------
-
         points = triangulate(us, vs)
 
         if len(points) > 0:
-
             # ----------------------------------------
             # D. CAMERA MOTION COMPENSATION
             # ----------------------------------------
-
             points = compensate_camera_motion(
                 points,
                 frame_idx,
@@ -361,7 +379,6 @@ for video_file, angle in VIDEOS:
         frame_idx += 1
 
         if frame_idx % 100 == 0:
-
             print(
                 f"Frames: {frame_idx} | "
                 f"Points: {sum(len(p) for p in scan_points)}"
@@ -372,9 +389,7 @@ for video_file, angle in VIDEOS:
     # --------------------------------------------
     # E. COMBINE ALL FRAMES
     # --------------------------------------------
-
     if not scan_points:
-
         print("No points generated for:", video_file)
         continue
 
@@ -385,7 +400,6 @@ for video_file, angle in VIDEOS:
     # --------------------------------------------
     # F. SAVE ORIGINAL WORLD-COORDINATE SCAN
     # --------------------------------------------
-
     color = SCAN_COLORS[angle]
 
     raw_colors = np.tile(
@@ -407,7 +421,6 @@ for video_file, angle in VIDEOS:
     # --------------------------------------------
     # G. INVERSE ROTATE ENTIRE SCAN
     # --------------------------------------------
-
     aligned_points = inverse_rotate_points(
         raw_points,
         angle
@@ -420,7 +433,6 @@ for video_file, angle in VIDEOS:
     # --------------------------------------------
     # H. SAVE ALIGNED INDIVIDUAL SCAN
     # --------------------------------------------
-
     aligned_filename = video_file.replace(
         ".mp4",
         "_aligned.ply"
@@ -435,7 +447,6 @@ for video_file, angle in VIDEOS:
     # --------------------------------------------
     # I. ADD TO FINAL MERGED DATASET
     # --------------------------------------------
-
     merged_points.append(aligned_points)
     merged_colors.append(raw_colors)
 
@@ -447,7 +458,6 @@ for video_file, angle in VIDEOS:
 # ============================================================
 
 if not merged_points:
-
     raise RuntimeError("No valid point clouds generated!")
 
 final_points = np.vstack(merged_points)
