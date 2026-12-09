@@ -6,24 +6,56 @@ import numpy as np
 # 1. CONFIGURATION
 # ============================================================
 
+CALIB_DIR = "Calibrated_constants"
+SCAN_DIR = "Scan"
+OUTPUT_DIR = "."  # Current working directory where the script runs
+
 VIDEOS = [
-    ("scan_0deg.mp4", 0),
-    ("scan_120deg.mp4", 120),
-    ("scan_240deg.mp4", 240),
+    (os.path.join(SCAN_DIR, "scan_0deg.mp4"), 0),
+    (os.path.join(SCAN_DIR, "scan_120deg.mp4"), 120),
+    (os.path.join(SCAN_DIR, "scan_240deg.mp4"), 240),
 ]
+
+# Lighting theme: "dark" or "light"
+LIGHTING_THEME = "dark"
+
+THEME_PRESETS = {
+    "dark": {
+        "min_intensity_diff": 40,
+        "peak_min_brightness": 50,
+        "core_threshold_ratio": 0.65,
+        "roi_padding": 6,
+        "max_column_jump_px": 20.0,
+    },
+    "light": {
+        "min_intensity_diff": 65,
+        "peak_min_brightness": 90,
+        "core_threshold_ratio": 0.70,
+        "roi_padding": 5,
+        "max_column_jump_px": 12.0,
+    },
+}
+
+if LIGHTING_THEME not in THEME_PRESETS:
+    raise ValueError(
+        f"Invalid LIGHTING_THEME '{LIGHTING_THEME}'. Choose from: {list(THEME_PRESETS.keys())}"
+    )
+
+_theme = THEME_PRESETS[LIGHTING_THEME]
 
 # Camera calibration resolution
 CALIB_WIDTH = 1280
 CALIB_HEIGHT = 720
 
-# Laser detection thresholds
-MIN_INTENSITY_DIFF = 40
-PEAK_MIN_BRIGHTNESS = 50
-CORE_THRESHOLD_RATIO = 0.65
-ROI_PADDING = 6
+# Laser detection thresholds (set by LIGHTING_THEME)
+MIN_INTENSITY_DIFF = _theme["min_intensity_diff"]
+PEAK_MIN_BRIGHTNESS = _theme["peak_min_brightness"]
+CORE_THRESHOLD_RATIO = _theme["core_threshold_ratio"]
+ROI_PADDING = _theme["roi_padding"]
+MAX_COLUMN_JUMP_PX = _theme["max_column_jump_px"]
 
-# Vertical camera movement
-CAMERA_SPEED_MM_S = 3.75
+# Vertical camera movement (270 mm in 115 s)
+CAMERA_SPEED_MM_S = 270.0 / 115.0
 DEFAULT_FPS = 30.0
 
 # Camera coordinate system
@@ -33,8 +65,8 @@ DEFAULT_FPS = 30.0
 CAMERA_ORIGIN = np.array([0.0, 0.0, 0.0])
 
 # Rotation axis parallel to Y
-# Located 510 mm ahead of camera along Z
-ROTATION_CENTER = np.array([0.0, 0.0, 510.0])
+# Located 460 mm (46 cm) ahead of camera along Z
+ROTATION_CENTER = np.array([0.0, 0.0, 460.0])
 
 # RGB colours
 SCAN_COLORS = {
@@ -48,18 +80,21 @@ SCAN_COLORS = {
 # 2. LOAD CALIBRATION FILES
 # ============================================================
 
-if not os.path.exists("camera_calibration.npz"):
-    raise FileNotFoundError("camera_calibration.npz missing")
+camera_calib_path = os.path.join(CALIB_DIR, "camera_calibration.npz")
+laser_plane_path = os.path.join(CALIB_DIR, "laser_plane.npz")
 
-if not os.path.exists("laser_plane.npz"):
-    raise FileNotFoundError("laser_plane.npz missing")
+if not os.path.exists(camera_calib_path):
+    raise FileNotFoundError(f"{camera_calib_path} missing")
 
-calib = np.load("camera_calibration.npz")
+if not os.path.exists(laser_plane_path):
+    raise FileNotFoundError(f"{laser_plane_path} missing")
+
+calib = np.load(camera_calib_path)
 
 K = calib["mtx"]
 dist = calib["dist"]
 
-laser = np.load("laser_plane.npz")
+laser = np.load(laser_plane_path)
 
 A = float(laser["A"])
 B = float(laser["B"])
@@ -72,11 +107,13 @@ laser_normal = np.array(
 )
 
 print("\n========== CALIBRATION ==========")
+print("Lighting theme:", LIGHTING_THEME)
 print("Camera matrix:\n", K)
 print("Distortion coefficients:", dist)
 print(f"Laser plane: {A}X + {B}Y + {C}Z + {D} = 0")
 print("Camera origin:", CAMERA_ORIGIN)
 print("Rotation centre:", ROTATION_CENTER)
+print("Output directory:", os.path.abspath(OUTPUT_DIR))
 print("=================================\n")
 
 
@@ -84,7 +121,7 @@ print("=================================\n")
 # 3. LASER LINE DETECTION (RED ROI + BRIGHT CORE CENTROID)
 # ============================================================
 
-def detect_laser(frame):
+def detect_laser_pixels(frame):
     b, g, r = cv2.split(frame)
 
     red_intensity = (
@@ -99,13 +136,13 @@ def detect_laser(frame):
 
     gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
 
-    subpixel_u = []
-    subpixel_v = []
+    candidates_u = []
+    candidates_v = []
 
     for u in range(CALIB_WIDTH):
         col_red = red_intensity[:, u]
 
-        # Step 1: Locate the red laser region in this column
+        # Step 1: Locate the red laser halo in this column
         red_rows = np.where(col_red > 0)[0]
 
         if len(red_rows) == 0:
@@ -114,7 +151,7 @@ def detect_laser(frame):
         v_start = max(0, int(red_rows.min()) - ROI_PADDING)
         v_end = min(CALIB_HEIGHT, int(red_rows.max()) + ROI_PADDING + 1)
 
-        # Step 2: Inspect grayscale brightness inside the ROI
+        # Step 2: Examine grayscale brightness inside the ROI
         roi = gray[v_start:v_end, u].astype(np.float32)
 
         if len(roi) == 0:
@@ -156,10 +193,31 @@ def detect_laser(frame):
 
         v_center = float(np.sum(positions * weights) / total_intensity)
 
-        subpixel_u.append(float(u))
-        subpixel_v.append(v_center)
+        candidates_u.append(float(u))
+        candidates_v.append(v_center)
 
-    return subpixel_u, subpixel_v
+    if len(candidates_u) < 2:
+        return [], []
+
+    us_arr = np.array(candidates_u, dtype=np.float64)
+    vs_arr = np.array(candidates_v, dtype=np.float64)
+
+    keep = np.zeros(len(us_arr), dtype=bool)
+    for i in range(len(us_arr)):
+        close_prev = (
+            (i > 0)
+            and (abs(us_arr[i] - us_arr[i - 1]) <= 2.0)
+            and (abs(vs_arr[i] - vs_arr[i - 1]) <= MAX_COLUMN_JUMP_PX)
+        )
+        close_next = (
+            (i < len(us_arr) - 1)
+            and (abs(us_arr[i + 1] - us_arr[i]) <= 2.0)
+            and (abs(vs_arr[i + 1] - vs_arr[i]) <= MAX_COLUMN_JUMP_PX)
+        )
+        if close_prev or close_next:
+            keep[i] = True
+
+    return us_arr[keep].tolist(), vs_arr[keep].tolist()
 
 
 # ============================================================
@@ -238,37 +296,7 @@ def compensate_camera_motion(points, frame_idx, fps):
 
 
 # ============================================================
-# 6. INVERSE ROTATION
-# ============================================================
-
-def inverse_rotate_points(points, angle_deg):
-    if angle_deg == 0:
-        return points.copy()
-
-    # Undo the physical object rotation
-    theta = np.radians(-angle_deg)
-
-    # Rotation around camera Y-axis
-    R = np.array([
-        [np.cos(theta), 0, np.sin(theta)],
-        [0, 1, 0],
-        [-np.sin(theta), 0, np.cos(theta)]
-    ])
-
-    # Translate relative to rotation axis
-    centered = points - ROTATION_CENTER
-
-    # Apply inverse rotation
-    rotated = centered @ R.T
-
-    # Translate back to original coordinates
-    aligned = rotated + ROTATION_CENTER
-
-    return aligned
-
-
-# ============================================================
-# 7. PLY EXPORT
+# 6. PLY EXPORT
 # ============================================================
 
 def save_ply(filename, points, colors):
@@ -276,6 +304,9 @@ def save_ply(filename, points, colors):
         print("No points to save:", filename)
         return
 
+    out_dir = os.path.dirname(filename)
+    if out_dir:
+        os.makedirs(out_dir, exist_ok=True)
     print(f"Saving {len(points)} points -> {filename}")
 
     with open(filename, "w") as f:
@@ -306,11 +337,8 @@ def save_ply(filename, points, colors):
 
 
 # ============================================================
-# 8. PROCESS ALL THREE VIDEOS
+# 7. PROCESS ALL THREE VIDEOS
 # ============================================================
-
-merged_points = []
-merged_colors = []
 
 for video_file, angle in VIDEOS:
     if not os.path.exists(video_file):
@@ -320,7 +348,6 @@ for video_file, angle in VIDEOS:
     print("\n====================================")
     print("PROCESSING:", video_file)
     print("Physical rotation:", angle)
-    print("Inverse rotation:", -angle)
     print("====================================")
 
     cap = cv2.VideoCapture(video_file)
@@ -357,7 +384,7 @@ for video_file, angle in VIDEOS:
         # --------------------------------------------
         # B. DETECT LASER
         # --------------------------------------------
-        us, vs = detect_laser(frame)
+        us, vs = detect_laser_pixels(frame)
 
         # --------------------------------------------
         # C. LASER TRIANGULATION
@@ -407,10 +434,8 @@ for video_file, angle in VIDEOS:
         (len(raw_points), 1)
     )
 
-    raw_filename = video_file.replace(
-        ".mp4",
-        "_raw.ply"
-    )
+    base_name = os.path.basename(video_file).replace(".mp4", "_raw.ply")
+    raw_filename = os.path.join(OUTPUT_DIR, base_name)
 
     save_ply(
         raw_filename,
@@ -418,71 +443,11 @@ for video_file, angle in VIDEOS:
         raw_colors
     )
 
-    # --------------------------------------------
-    # G. INVERSE ROTATE ENTIRE SCAN
-    # --------------------------------------------
-    aligned_points = inverse_rotate_points(
-        raw_points,
-        angle
-    )
-
-    print(
-        f"Applied inverse rotation: {-angle} degrees"
-    )
-
-    # --------------------------------------------
-    # H. SAVE ALIGNED INDIVIDUAL SCAN
-    # --------------------------------------------
-    aligned_filename = video_file.replace(
-        ".mp4",
-        "_aligned.ply"
-    )
-
-    save_ply(
-        aligned_filename,
-        aligned_points,
-        raw_colors
-    )
-
-    # --------------------------------------------
-    # I. ADD TO FINAL MERGED DATASET
-    # --------------------------------------------
-    merged_points.append(aligned_points)
-    merged_colors.append(raw_colors)
-
     print("Completed:", video_file)
 
 
 # ============================================================
-# 9. MERGE ALL ALIGNED SCANS
-# ============================================================
-
-if not merged_points:
-    raise RuntimeError("No valid point clouds generated!")
-
-final_points = np.vstack(merged_points)
-
-final_colors = np.vstack(merged_colors)
-
-print("\n========== MERGING ==========")
-
-print("Total scans:", len(merged_points))
-print("Total points:", len(final_points))
-
-
-# ============================================================
-# 10. EXPORT FINAL RECONSTRUCTION
-# ============================================================
-
-save_ply(
-    "merged_all_scans.ply",
-    final_points,
-    final_colors
-)
-
-
-# ============================================================
-# 11. FINAL STATISTICS
+# 8. FINAL STATISTICS
 # ============================================================
 
 print("\n========== FINAL RESULTS ==========")
@@ -492,19 +457,10 @@ print("Rotation axis:", ROTATION_CENTER)
 
 print("Camera speed:", CAMERA_SPEED_MM_S, "mm/s")
 
-print("Scans merged:", len(merged_points))
-print("Total points:", len(final_points))
-
 print("\nGenerated files:")
 
-print("1. scan_0deg_raw.ply")
-print("2. scan_120deg_raw.ply")
-print("3. scan_240deg_raw.ply")
-
-print("4. scan_0deg_aligned.ply")
-print("5. scan_120deg_aligned.ply")
-print("6. scan_240deg_aligned.ply")
-
-print("7. merged_all_scans.ply")
+print("1.", os.path.abspath(os.path.join(OUTPUT_DIR, "scan_0deg_raw.ply")))
+print("2.", os.path.abspath(os.path.join(OUTPUT_DIR, "scan_120deg_raw.ply")))
+print("3.", os.path.abspath(os.path.join(OUTPUT_DIR, "scan_240deg_raw.ply")))
 
 print("\nRECONSTRUCTION COMPLETE!")
